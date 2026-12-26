@@ -80,29 +80,94 @@ fn proxy_down_means_closed() {
 
 #[test]
 fn broker_unreachable_denies_cred_use() {
-    // Empty broker (unreachable store) -> inject returns None, body has no-auth, never literal.
-    let b = toolcage_broker::Broker::new();
-    assert_eq!(b.inject("github_token", "github", "GET", "/"), None);
-    let dir = std::env::temp_dir().join("tc-chaos-broker");
+    // Empty broker (unreachable store) -> inject returns None and no
+    // Authorization header is attached. Uses a 1-byte egress budget so
+    // pre-charge stops before any live external network dial (hermetic,
+    // matching `destination.rs` and `budget_precharge_denies_before_network`).
+    let empty_broker = toolcage_broker::Broker::new();
+    assert_eq!(
+        empty_broker.inject("github_token", "github", "GET", "/repos/acme/app/issues/1"),
+        None
+    );
+
+    let dir = std::env::temp_dir().join(format!("tc-chaos-broker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let audit = dir.join("a.jsonl");
-    let _ = std::fs::remove_file(&audit);
-    let o = sup_at(&audit)
+
+    let mut pol = sample_policy();
+    pol.limits.egress_bytes = 1;
+    let mut sup = sup_at(&audit);
+    sup.policy = pol;
+
+    let rl = toolcage_capability::RevocationList::default();
+    let mut proxy = toolcage_proxy::Proxy::new().unwrap();
+
+    let last_bytes = |p: &std::path::Path| -> u64 {
+        let text = std::fs::read_to_string(p).unwrap();
+        let line = text.lines().last().unwrap();
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        v["bytes"].as_u64().unwrap()
+    };
+
+    // 1. Empty/unreachable broker: policy and approval allow up to pre-charge,
+    //    with zero Authorization header bytes added.
+    let o_empty = sup
         .fetch_via_proxy(
-            &b,
+            &empty_broker,
             &mut toolcage_proxy::Budgets::default(),
-            &mut toolcage_proxy::Proxy::new().unwrap(),
+            &mut proxy,
             "github",
             "GET",
             "/repos/acme/app/issues/1",
             None,
-            &toolcage_capability::RevocationList::default(),
+            &rl,
             true,
         )
         .unwrap();
-    // No credential injected -> proxy connects without auth header; body has no secret.
-    assert!(o.allowed);
-    assert!(!o.body.contains("s3cr3t"));
+    assert!(!o_empty.allowed);
+    assert_eq!(o_empty.rule_ids, vec!["budget:exceeded".to_string()]);
+    assert!(!o_empty.body.contains("s3cr3t"));
+    let empty_bytes = last_bytes(&audit);
+
+    // 2. Populated broker on the identical call attaches `Authorization: Bearer s3cr3t\r\n`,
+    //    proving the empty broker attached no credential header at all.
+    let mut armed_broker = toolcage_broker::Broker::new();
+    armed_broker.insert(toolcage_broker::Credential {
+        name: "github_token".into(),
+        value: "s3cr3t".into(),
+        use_with: "github".into(),
+        methods: vec![],
+        paths: vec![],
+        expires_at: None,
+        encrypted_value: None,
+    });
+    let o_armed = sup
+        .fetch_via_proxy(
+            &armed_broker,
+            &mut toolcage_proxy::Budgets::default(),
+            &mut proxy,
+            "github",
+            "GET",
+            "/repos/acme/app/issues/1",
+            None,
+            &rl,
+            true,
+        )
+        .unwrap();
+    assert!(!o_armed.allowed);
+    assert_eq!(o_armed.rule_ids, vec!["budget:exceeded".to_string()]);
+    assert!(!o_armed.body.contains("s3cr3t"));
+    let armed_bytes = last_bytes(&audit);
+
+    let auth_header_bytes = "Authorization: Bearer s3cr3t\r\n".len() as u64;
+    assert_eq!(
+        armed_bytes - empty_bytes,
+        auth_header_bytes,
+        "empty broker must attach zero credential header bytes (empty={empty_bytes}, armed={armed_bytes})"
+    );
+    let audit_text = std::fs::read_to_string(&audit).unwrap();
+    assert!(!audit_text.contains("s3cr3t"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
