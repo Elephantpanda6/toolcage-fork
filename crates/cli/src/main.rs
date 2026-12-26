@@ -576,52 +576,6 @@ fn approval_queue_file(audit: &std::path::Path) -> PathBuf {
     PathBuf::from(format!("{}.approval-queue.json", audit.display()))
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn budget_file_appends_not_replaces_extension() {
-        use super::budget_file;
-        use std::path::Path;
-        // Distinct logs get distinct budget stores.
-        let a = budget_file(Path::new("audit.jsonl"));
-        let b = budget_file(Path::new("audit.log"));
-        assert_eq!(a, Path::new("audit.jsonl.budgets.json"));
-        assert_eq!(b, Path::new("audit.log.budgets.json"));
-        assert_ne!(a, b, "distinct logs must not share a budget store");
-        // The old with_extension naming collapsed them all.
-        assert_ne!(a, Path::new("audit.budgets.json"));
-    }
-
-    #[test]
-    fn approval_queue_file_appends_suffix() {
-        use super::approval_queue_file;
-        use std::path::Path;
-        let q = approval_queue_file(Path::new("/var/log/audit.jsonl"));
-        assert_eq!(q, Path::new("/var/log/audit.jsonl.approval-queue.json"));
-    }
-
-    #[test]
-    fn resolve_for_containment_handles_relative_and_missing_ancestors() {
-        use super::resolve_for_containment;
-        use std::path::Path;
-        let ws = resolve_for_containment(Path::new("."));
-        let rel = resolve_for_containment(Path::new("nonexistent_dir/sub/audit.jsonl"));
-        assert!(
-            rel.starts_with(&ws),
-            "relative nested path {} must resolve inside cwd {}",
-            rel.display(),
-            ws.display()
-        );
-        let bare = resolve_for_containment(Path::new("not_yet_created_audit.jsonl"));
-        assert!(
-            bare.starts_with(&ws),
-            "bare relative file {} must resolve inside cwd {}",
-            bare.display(),
-            ws.display()
-        );
-    }
-}
-
 fn load_token(p: &Option<PathBuf>) -> anyhow::Result<Option<toolcage_capability::Token>> {
     if let Some(f) = p {
         Ok(Some(serde_json::from_str(&std::fs::read_to_string(f)?)?))
@@ -2487,4 +2441,50 @@ credentials:
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn budget_file_appends_not_replaces_extension() {
+        use super::budget_file;
+        use std::path::Path;
+        // Distinct logs get distinct budget stores.
+        let a = budget_file(Path::new("audit.jsonl"));
+        let b = budget_file(Path::new("audit.log"));
+        assert_eq!(a, Path::new("audit.jsonl.budgets.json"));
+        assert_eq!(b, Path::new("audit.log.budgets.json"));
+        assert_ne!(a, b, "distinct logs must not share a budget store");
+        // The old with_extension naming collapsed them all.
+        assert_ne!(a, Path::new("audit.budgets.json"));
+    }
+
+    #[test]
+    fn approval_queue_file_appends_suffix() {
+        use super::approval_queue_file;
+        use std::path::Path;
+        let q = approval_queue_file(Path::new("/var/log/audit.jsonl"));
+        assert_eq!(q, Path::new("/var/log/audit.jsonl.approval-queue.json"));
+    }
+
+    #[test]
+    fn resolve_for_containment_handles_relative_and_missing_ancestors() {
+        use super::resolve_for_containment;
+        use std::path::Path;
+        let ws = resolve_for_containment(Path::new("."));
+        let rel = resolve_for_containment(Path::new("nonexistent_dir/sub/audit.jsonl"));
+        assert!(
+            rel.starts_with(&ws),
+            "relative nested path {} must resolve inside cwd {}",
+            rel.display(),
+            ws.display()
+        );
+        let bare = resolve_for_containment(Path::new("not_yet_created_audit.jsonl"));
+        assert!(
+            bare.starts_with(&ws),
+            "bare relative file {} must resolve inside cwd {}",
+            bare.display(),
+            ws.display()
+        );
+    }
 }

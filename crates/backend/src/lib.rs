@@ -60,6 +60,46 @@ pub struct SessionSpec {
     pub workspace: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct CommandResult {
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
+}
+
+pub trait Backend {
+    fn tier(&self) -> Tier;
+    fn capabilities(&self) -> TierCaps;
+    /// Returns true if this backend can honor the policy's min_isolation.
+    fn honors(&self, min_isolation: &str) -> bool {
+        let Ok(need) = Tier::parse(min_isolation) else {
+            return false;
+        };
+        matches!(
+            (need, self.tier()),
+            (Tier::Tier0, _)
+                | (Tier::Tier1, Tier::Tier1 | Tier::Tier2)
+                | (Tier::Tier2, Tier::Tier2)
+        )
+    }
+    fn create(&mut self, spec: &SessionSpec) -> anyhow::Result<()>;
+    fn destroy(&mut self, id: &str) -> anyhow::Result<()>;
+    /// Run argv inside an isolated session. Tier0 implements this with
+    /// namespaces + Landlock + seccomp; other tiers return Err until wired.
+    /// `timeout_secs` bounds wall-clock time; `cap` bounds each output stream.
+    /// Kill on timeout (fail-closed); truncation flagged in audit outcome.
+    fn exec(
+        &mut self,
+        _id: &str,
+        _argv: &[String],
+        _timeout_secs: u64,
+        _cap: usize,
+    ) -> anyhow::Result<CommandResult> {
+        anyhow::bail!("backend exec not implemented for tier {:?}", self.tier())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,45 +273,5 @@ mod tests {
         assert!(t2.honors("tier0"));
         assert!(t2.honors("tier1"));
         assert!(t2.honors("tier2"));
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct CommandResult {
-    pub exit_code: Option<i32>,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    pub truncated: bool,
-}
-
-pub trait Backend {
-    fn tier(&self) -> Tier;
-    fn capabilities(&self) -> TierCaps;
-    /// Returns true if this backend can honor the policy's min_isolation.
-    fn honors(&self, min_isolation: &str) -> bool {
-        let Ok(need) = Tier::parse(min_isolation) else {
-            return false;
-        };
-        matches!(
-            (need, self.tier()),
-            (Tier::Tier0, _)
-                | (Tier::Tier1, Tier::Tier1 | Tier::Tier2)
-                | (Tier::Tier2, Tier::Tier2)
-        )
-    }
-    fn create(&mut self, spec: &SessionSpec) -> anyhow::Result<()>;
-    fn destroy(&mut self, id: &str) -> anyhow::Result<()>;
-    /// Run argv inside an isolated session. Tier0 implements this with
-    /// namespaces + Landlock + seccomp; other tiers return Err until wired.
-    /// `timeout_secs` bounds wall-clock time; `cap` bounds each output stream.
-    /// Kill on timeout (fail-closed); truncation flagged in audit outcome.
-    fn exec(
-        &mut self,
-        _id: &str,
-        _argv: &[String],
-        _timeout_secs: u64,
-        _cap: usize,
-    ) -> anyhow::Result<CommandResult> {
-        anyhow::bail!("backend exec not implemented for tier {:?}", self.tier())
     }
 }

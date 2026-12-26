@@ -1367,6 +1367,152 @@ impl Backend for FcBackend {
     }
 }
 
+/// Snapshot management utilities for retention and cleanup.
+pub mod snapshot {
+    use anyhow::Result;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
+
+    /// Configuration for snapshot retention policy.
+    #[derive(Debug, Clone)]
+    pub struct RetentionPolicy {
+        /// Maximum number of snapshots to keep.
+        pub max_snapshots: usize,
+        /// Maximum age of snapshots in seconds.
+        pub max_age_secs: u64,
+        /// Minimum free disk space to maintain (bytes).
+        pub min_free_bytes: u64,
+    }
+
+    impl Default for RetentionPolicy {
+        fn default() -> Self {
+            Self {
+                max_snapshots: 10,
+                max_age_secs: 30 * 24 * 60 * 60,    // 30 days
+                min_free_bytes: 1024 * 1024 * 1024, // 1 GB
+            }
+        }
+    }
+
+    /// Metadata for a tracked snapshot.
+    #[derive(Debug, Clone)]
+    pub struct SnapshotInfo {
+        pub path: PathBuf,
+        pub created_at: SystemTime,
+        pub size_bytes: u64,
+        pub hash: String,
+    }
+
+    /// List all snapshot files in a directory.
+    pub fn list_snapshots(dir: &Path) -> Result<Vec<SnapshotInfo>> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let mut snapshots = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("snap") {
+                let metadata = fs::symlink_metadata(&path)?;
+                if !metadata.is_file() {
+                    continue;
+                }
+                let created_at = metadata.created().or_else(|_| metadata.modified())?;
+                let size_bytes = metadata.len();
+                // Compute hash in 64 KiB chunks.
+                let mut file = fs::File::open(&path)?;
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                let hash = hex::encode(hasher.finalize());
+                snapshots.push(SnapshotInfo {
+                    path,
+                    created_at,
+                    size_bytes,
+                    hash,
+                });
+            }
+        }
+        // Sort by creation time (newest first)
+        snapshots.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(snapshots)
+    }
+
+    /// Apply retention policy: delete old/extra snapshots.
+    pub fn apply_retention(dir: &Path, policy: &RetentionPolicy) -> Result<usize> {
+        let mut snapshots = list_snapshots(dir)?;
+        let mut deleted = 0;
+
+        // Check disk space
+        let mut free_space = get_free_space(dir)?;
+
+        // Delete by age
+        let now = SystemTime::now();
+        let mut i = 0;
+        while i < snapshots.len() {
+            let snap = &snapshots[i];
+            let age = now.duration_since(snap.created_at).unwrap_or_default();
+            if age.as_secs() > policy.max_age_secs {
+                fs::remove_file(&snap.path)?;
+                free_space += snap.size_bytes;
+                deleted += 1;
+                snapshots.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+
+        // Delete by count (keep only max_snapshots newest)
+        while snapshots.len() > policy.max_snapshots {
+            let snap = snapshots.pop().unwrap();
+            fs::remove_file(&snap.path)?;
+            free_space += snap.size_bytes;
+            deleted += 1;
+        }
+
+        // Delete by disk space if needed
+        while free_space < policy.min_free_bytes && !snapshots.is_empty() {
+            let snap = snapshots.pop().unwrap();
+            fs::remove_file(&snap.path)?;
+            free_space += snap.size_bytes;
+            deleted += 1;
+        }
+
+        Ok(deleted)
+    }
+
+    /// Get free disk space for a path.
+    fn get_free_space(path: &Path) -> Result<u64> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            let res = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+            if res != 0 {
+                return Err(anyhow::anyhow!("statvfs failed"));
+            }
+            let bs = if stat.f_frsize > 0 {
+                stat.f_frsize
+            } else {
+                stat.f_bsize
+            };
+            let free = (bs as u64).saturating_mul(stat.f_bavail as u64);
+            Ok(free)
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(u64::MAX)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2815,152 +2961,6 @@ mod image_tests {
         assert_eq!(m.snapshot_hash, sha(&snapshot));
         assert_eq!(m.mem_file_hash, sha(&mem));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// Snapshot management utilities for retention and cleanup.
-pub mod snapshot {
-    use anyhow::Result;
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::time::SystemTime;
-
-    /// Configuration for snapshot retention policy.
-    #[derive(Debug, Clone)]
-    pub struct RetentionPolicy {
-        /// Maximum number of snapshots to keep.
-        pub max_snapshots: usize,
-        /// Maximum age of snapshots in seconds.
-        pub max_age_secs: u64,
-        /// Minimum free disk space to maintain (bytes).
-        pub min_free_bytes: u64,
-    }
-
-    impl Default for RetentionPolicy {
-        fn default() -> Self {
-            Self {
-                max_snapshots: 10,
-                max_age_secs: 30 * 24 * 60 * 60,    // 30 days
-                min_free_bytes: 1024 * 1024 * 1024, // 1 GB
-            }
-        }
-    }
-
-    /// Metadata for a tracked snapshot.
-    #[derive(Debug, Clone)]
-    pub struct SnapshotInfo {
-        pub path: PathBuf,
-        pub created_at: SystemTime,
-        pub size_bytes: u64,
-        pub hash: String,
-    }
-
-    /// List all snapshot files in a directory.
-    pub fn list_snapshots(dir: &Path) -> Result<Vec<SnapshotInfo>> {
-        use sha2::{Digest, Sha256};
-        use std::io::Read;
-        let mut snapshots = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("snap") {
-                let metadata = fs::symlink_metadata(&path)?;
-                if !metadata.is_file() {
-                    continue;
-                }
-                let created_at = metadata.created().or_else(|_| metadata.modified())?;
-                let size_bytes = metadata.len();
-                // Compute hash in 64 KiB chunks.
-                let mut file = fs::File::open(&path)?;
-                let mut hasher = Sha256::new();
-                let mut buf = [0u8; 64 * 1024];
-                loop {
-                    let n = file.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    hasher.update(&buf[..n]);
-                }
-                let hash = hex::encode(hasher.finalize());
-                snapshots.push(SnapshotInfo {
-                    path,
-                    created_at,
-                    size_bytes,
-                    hash,
-                });
-            }
-        }
-        // Sort by creation time (newest first)
-        snapshots.sort_by_key(|a| std::cmp::Reverse(a.created_at));
-        Ok(snapshots)
-    }
-
-    /// Apply retention policy: delete old/extra snapshots.
-    pub fn apply_retention(dir: &Path, policy: &RetentionPolicy) -> Result<usize> {
-        let mut snapshots = list_snapshots(dir)?;
-        let mut deleted = 0;
-
-        // Check disk space
-        let mut free_space = get_free_space(dir)?;
-
-        // Delete by age
-        let now = SystemTime::now();
-        let mut i = 0;
-        while i < snapshots.len() {
-            let snap = &snapshots[i];
-            let age = now.duration_since(snap.created_at).unwrap_or_default();
-            if age.as_secs() > policy.max_age_secs {
-                fs::remove_file(&snap.path)?;
-                free_space += snap.size_bytes;
-                deleted += 1;
-                snapshots.remove(i);
-            } else {
-                i += 1;
-            }
-        }
-
-        // Delete by count (keep only max_snapshots newest)
-        while snapshots.len() > policy.max_snapshots {
-            let snap = snapshots.pop().unwrap();
-            fs::remove_file(&snap.path)?;
-            free_space += snap.size_bytes;
-            deleted += 1;
-        }
-
-        // Delete by disk space if needed
-        while free_space < policy.min_free_bytes && !snapshots.is_empty() {
-            let snap = snapshots.pop().unwrap();
-            fs::remove_file(&snap.path)?;
-            free_space += snap.size_bytes;
-            deleted += 1;
-        }
-
-        Ok(deleted)
-    }
-
-    /// Get free disk space for a path.
-    fn get_free_space(path: &Path) -> Result<u64> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-            let res = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-            if res != 0 {
-                return Err(anyhow::anyhow!("statvfs failed"));
-            }
-            let bs = if stat.f_frsize > 0 {
-                stat.f_frsize
-            } else {
-                stat.f_bsize
-            };
-            let free = (bs as u64).saturating_mul(stat.f_bavail as u64);
-            Ok(free)
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(u64::MAX)
-        }
     }
 }
 

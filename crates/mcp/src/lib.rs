@@ -379,6 +379,259 @@ pub fn check_server_cmd_with_policy(
     Ok(())
 }
 
+/// MCP server registry entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerEntry {
+    /// Unique server name.
+    pub name: String,
+    /// Command to run the server (argv array).
+    pub command: Vec<String>,
+    /// Policy file used to validate the server command.
+    pub policy_path: PathBuf,
+}
+
+/// MCP server registry for persisting registered servers to disk.
+pub struct ServerRegistry {
+    path: PathBuf,
+    servers: BTreeMap<String, ServerEntry>,
+}
+
+impl ServerRegistry {
+    /// Default registry path: ~/.config/toolcage/mcp-servers.json
+    pub fn default_path() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("toolcage")
+            .join("mcp-servers.json")
+    }
+
+    /// Load the registry from disk, or create a new empty one.
+    pub fn load(path: Option<PathBuf>) -> Result<Self> {
+        let path = path.unwrap_or_else(Self::default_path);
+        let servers = if path.exists() {
+            let content = std::fs::read_to_string(&path)?;
+            serde_json::from_str(&content).unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        Ok(Self { path, servers })
+    }
+
+    /// Register a new server.
+    pub fn register(&mut self, entry: ServerEntry) -> Result<()> {
+        if self.servers.contains_key(&entry.name) {
+            anyhow::bail!("server '{}' already registered", entry.name);
+        }
+        self.servers.insert(entry.name.clone(), entry);
+        self.save()
+    }
+
+    /// Unregister a server by name.
+    pub fn unregister(&mut self, name: &str) -> Result<()> {
+        self.servers.remove(name);
+        self.save()
+    }
+
+    /// Get a server by name.
+    pub fn get(&self, name: &str) -> Option<&ServerEntry> {
+        self.servers.get(name)
+    }
+
+    /// List all registered servers.
+    pub fn list(&self) -> Vec<&ServerEntry> {
+        self.servers.values().collect()
+    }
+
+    /// Save the registry to disk.
+    fn save(&self) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let content = serde_json::to_string_pretty(&self.servers)?;
+        std::fs::write(&self.path, content)?;
+        Ok(())
+    }
+}
+
+/// A running MCP server process, sandboxed via the supervisor.
+/// The server communicates via stdio (JSON-RPC).
+#[allow(dead_code)]
+pub struct ServerProcess {
+    /// The supervisor managing the server process (reserved for future policy enforcement).
+    supervisor: toolcage_supervisor::Supervisor,
+    /// The server's stdin for sending requests.
+    stdin: Option<std::process::ChildStdin>,
+    /// The server's stdout for reading responses.
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    /// The server's stderr for capturing logs.
+    stderr: std::process::ChildStderr,
+    /// The underlying child process handle.
+    child: std::process::Child,
+}
+
+/// Maximum response line size read from a child MCP server (1 MiB).
+const MAX_MCP_SERVER_LINE: usize = 1024 * 1024;
+
+impl ServerProcess {
+    /// Spawn a new MCP server process, sandboxed via the supervisor.
+    /// Returns the ServerProcess handle for communicating with the server.
+    pub fn spawn(
+        command: &[String],
+        policy: &toolcage_policy::Policy,
+        audit_path: &std::path::Path,
+    ) -> anyhow::Result<Self> {
+        // Validate the server command against the caller's policy first.
+        check_server_cmd_with_policy(policy, command)?;
+
+        let session = format!("mcp-server-{}", std::process::id());
+        let ts_wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            .to_string();
+        let request_hash =
+            toolcage_audit::hash_for("req", &serde_json::json!({ "command": command }));
+        let mut writer = toolcage_audit::Writer::open(audit_path)?;
+        writer.append(toolcage_audit::Event {
+            seq: 0,
+            ts_wall,
+            session: session.clone(),
+            actor: "host".into(),
+            action: "mcp.server.spawn".into(),
+            request_hash,
+            decision: "allow".into(),
+            rule_ids: vec!["mcp:server-spawn".into()],
+            token_rev_id: String::new(),
+            result: command[0].clone(),
+            bytes: 0,
+            claimed_by: "host".into(),
+            prev_hash: String::new(),
+            hash: String::new(),
+        })?;
+
+        // Create a supervisor for the server process
+        let mut supervisor = toolcage_supervisor::Supervisor::default();
+        supervisor.policy = policy.clone();
+        supervisor.audit_path = audit_path.to_path_buf();
+        supervisor.session = session;
+        supervisor.tier = toolcage_backend::Tier::Tier0;
+        supervisor.allow_unisolated = true; // Server processes run unisolated in v0
+
+        // Spawn the server process with a scrubbed environment.
+        let mut child = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+
+        let stdin = child.stdin.take();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let stderr = child.stderr.take().unwrap();
+
+        Ok(Self {
+            supervisor,
+            stdin,
+            stdout,
+            stderr,
+            child,
+        })
+    }
+
+    /// Send a JSON-RPC request to the server and wait for the response.
+    pub fn request(&mut self, request: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        use std::io::Write;
+
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("stdin not available"))?;
+        let request_str = serde_json::to_string(request)?;
+        writeln!(stdin, "{}", request_str)?;
+        stdin.flush()?;
+
+        // Read one response line bounded to MAX_MCP_SERVER_LINE bytes.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut oversized = false;
+        loop {
+            let available = self.stdout.fill_buf()?;
+            if available.is_empty() {
+                if oversized {
+                    anyhow::bail!("mcp server response exceeded {MAX_MCP_SERVER_LINE} bytes");
+                }
+                if buf.is_empty() {
+                    anyhow::bail!("mcp server closed stdout without response");
+                }
+                break;
+            }
+            match available.iter().position(|&b| b == b'\n') {
+                Some(i) => {
+                    if !oversized && buf.len() + i > MAX_MCP_SERVER_LINE {
+                        oversized = true;
+                    }
+                    if !oversized {
+                        buf.extend_from_slice(&available[..i]);
+                    }
+                    self.stdout.consume(i + 1);
+                    if oversized {
+                        anyhow::bail!("mcp server response exceeded {MAX_MCP_SERVER_LINE} bytes");
+                    }
+                    break;
+                }
+                None => {
+                    if !oversized {
+                        if buf.len() + available.len() > MAX_MCP_SERVER_LINE {
+                            oversized = true;
+                        } else {
+                            buf.extend_from_slice(available);
+                        }
+                    }
+                    let len = available.len();
+                    self.stdout.consume(len);
+                }
+            }
+        }
+        let line = String::from_utf8(buf)
+            .map_err(|_| anyhow::anyhow!("mcp server response is not valid UTF-8"))?;
+        let response: serde_json::Value = serde_json::from_str(line.trim())?;
+        Ok(response)
+    }
+
+    /// Send a notification (no response expected).
+    pub fn notify(&mut self, notification: &serde_json::Value) -> anyhow::Result<()> {
+        use std::io::Write;
+
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("stdin not available"))?;
+        let notif_str = serde_json::to_string(notification)?;
+        writeln!(stdin, "{}", notif_str)?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    /// Terminate the server process gracefully.
+    pub fn terminate(&mut self) -> anyhow::Result<()> {
+        self.child.kill()?;
+        self.child.wait()?;
+        Ok(())
+    }
+
+    /// Get a reference to stderr for log capturing.
+    pub fn stderr(&mut self) -> &mut std::process::ChildStderr {
+        &mut self.stderr
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let _ = self.terminate();
+    }
+}
+
 #[cfg(test)]
 mod tests {}
 
@@ -1172,257 +1425,4 @@ fn rpc_response_error_omits_result() {
         s.contains("-32603"),
         "error response must include INTERNAL_ERROR code: {s}"
     );
-}
-
-/// MCP server registry entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServerEntry {
-    /// Unique server name.
-    pub name: String,
-    /// Command to run the server (argv array).
-    pub command: Vec<String>,
-    /// Policy file used to validate the server command.
-    pub policy_path: PathBuf,
-}
-
-/// MCP server registry for persisting registered servers to disk.
-pub struct ServerRegistry {
-    path: PathBuf,
-    servers: BTreeMap<String, ServerEntry>,
-}
-
-impl ServerRegistry {
-    /// Default registry path: ~/.config/toolcage/mcp-servers.json
-    pub fn default_path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("toolcage")
-            .join("mcp-servers.json")
-    }
-
-    /// Load the registry from disk, or create a new empty one.
-    pub fn load(path: Option<PathBuf>) -> Result<Self> {
-        let path = path.unwrap_or_else(Self::default_path);
-        let servers = if path.exists() {
-            let content = std::fs::read_to_string(&path)?;
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            BTreeMap::new()
-        };
-        Ok(Self { path, servers })
-    }
-
-    /// Register a new server.
-    pub fn register(&mut self, entry: ServerEntry) -> Result<()> {
-        if self.servers.contains_key(&entry.name) {
-            anyhow::bail!("server '{}' already registered", entry.name);
-        }
-        self.servers.insert(entry.name.clone(), entry);
-        self.save()
-    }
-
-    /// Unregister a server by name.
-    pub fn unregister(&mut self, name: &str) -> Result<()> {
-        self.servers.remove(name);
-        self.save()
-    }
-
-    /// Get a server by name.
-    pub fn get(&self, name: &str) -> Option<&ServerEntry> {
-        self.servers.get(name)
-    }
-
-    /// List all registered servers.
-    pub fn list(&self) -> Vec<&ServerEntry> {
-        self.servers.values().collect()
-    }
-
-    /// Save the registry to disk.
-    fn save(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let content = serde_json::to_string_pretty(&self.servers)?;
-        std::fs::write(&self.path, content)?;
-        Ok(())
-    }
-}
-
-/// A running MCP server process, sandboxed via the supervisor.
-/// The server communicates via stdio (JSON-RPC).
-#[allow(dead_code)]
-pub struct ServerProcess {
-    /// The supervisor managing the server process (reserved for future policy enforcement).
-    supervisor: toolcage_supervisor::Supervisor,
-    /// The server's stdin for sending requests.
-    stdin: Option<std::process::ChildStdin>,
-    /// The server's stdout for reading responses.
-    stdout: std::io::BufReader<std::process::ChildStdout>,
-    /// The server's stderr for capturing logs.
-    stderr: std::process::ChildStderr,
-    /// The underlying child process handle.
-    child: std::process::Child,
-}
-
-/// Maximum response line size read from a child MCP server (1 MiB).
-const MAX_MCP_SERVER_LINE: usize = 1024 * 1024;
-
-impl ServerProcess {
-    /// Spawn a new MCP server process, sandboxed via the supervisor.
-    /// Returns the ServerProcess handle for communicating with the server.
-    pub fn spawn(
-        command: &[String],
-        policy: &toolcage_policy::Policy,
-        audit_path: &std::path::Path,
-    ) -> anyhow::Result<Self> {
-        // Validate the server command against the caller's policy first.
-        check_server_cmd_with_policy(policy, command)?;
-
-        let session = format!("mcp-server-{}", std::process::id());
-        let ts_wall = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-            .to_string();
-        let request_hash =
-            toolcage_audit::hash_for("req", &serde_json::json!({ "command": command }));
-        let mut writer = toolcage_audit::Writer::open(audit_path)?;
-        writer.append(toolcage_audit::Event {
-            seq: 0,
-            ts_wall,
-            session: session.clone(),
-            actor: "host".into(),
-            action: "mcp.server.spawn".into(),
-            request_hash,
-            decision: "allow".into(),
-            rule_ids: vec!["mcp:server-spawn".into()],
-            token_rev_id: String::new(),
-            result: command[0].clone(),
-            bytes: 0,
-            claimed_by: "host".into(),
-            prev_hash: String::new(),
-            hash: String::new(),
-        })?;
-
-        // Create a supervisor for the server process
-        let mut supervisor = toolcage_supervisor::Supervisor::default();
-        supervisor.policy = policy.clone();
-        supervisor.audit_path = audit_path.to_path_buf();
-        supervisor.session = session;
-        supervisor.tier = toolcage_backend::Tier::Tier0;
-        supervisor.allow_unisolated = true; // Server processes run unisolated in v0
-
-        // Spawn the server process with a scrubbed environment.
-        let mut child = std::process::Command::new(&command[0])
-            .args(&command[1..])
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
-
-        let stdin = child.stdin.take();
-        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
-        let stderr = child.stderr.take().unwrap();
-
-        Ok(Self {
-            supervisor,
-            stdin,
-            stdout,
-            stderr,
-            child,
-        })
-    }
-
-    /// Send a JSON-RPC request to the server and wait for the response.
-    pub fn request(&mut self, request: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-        use std::io::Write;
-
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("stdin not available"))?;
-        let request_str = serde_json::to_string(request)?;
-        writeln!(stdin, "{}", request_str)?;
-        stdin.flush()?;
-
-        // Read one response line bounded to MAX_MCP_SERVER_LINE bytes.
-        let mut buf: Vec<u8> = Vec::new();
-        let mut oversized = false;
-        loop {
-            let available = self.stdout.fill_buf()?;
-            if available.is_empty() {
-                if oversized {
-                    anyhow::bail!("mcp server response exceeded {MAX_MCP_SERVER_LINE} bytes");
-                }
-                if buf.is_empty() {
-                    anyhow::bail!("mcp server closed stdout without response");
-                }
-                break;
-            }
-            match available.iter().position(|&b| b == b'\n') {
-                Some(i) => {
-                    if !oversized && buf.len() + i > MAX_MCP_SERVER_LINE {
-                        oversized = true;
-                    }
-                    if !oversized {
-                        buf.extend_from_slice(&available[..i]);
-                    }
-                    self.stdout.consume(i + 1);
-                    if oversized {
-                        anyhow::bail!("mcp server response exceeded {MAX_MCP_SERVER_LINE} bytes");
-                    }
-                    break;
-                }
-                None => {
-                    if !oversized {
-                        if buf.len() + available.len() > MAX_MCP_SERVER_LINE {
-                            oversized = true;
-                        } else {
-                            buf.extend_from_slice(available);
-                        }
-                    }
-                    let len = available.len();
-                    self.stdout.consume(len);
-                }
-            }
-        }
-        let line = String::from_utf8(buf)
-            .map_err(|_| anyhow::anyhow!("mcp server response is not valid UTF-8"))?;
-        let response: serde_json::Value = serde_json::from_str(line.trim())?;
-        Ok(response)
-    }
-
-    /// Send a notification (no response expected).
-    pub fn notify(&mut self, notification: &serde_json::Value) -> anyhow::Result<()> {
-        use std::io::Write;
-
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("stdin not available"))?;
-        let notif_str = serde_json::to_string(notification)?;
-        writeln!(stdin, "{}", notif_str)?;
-        stdin.flush()?;
-        Ok(())
-    }
-
-    /// Terminate the server process gracefully.
-    pub fn terminate(&mut self) -> anyhow::Result<()> {
-        self.child.kill()?;
-        self.child.wait()?;
-        Ok(())
-    }
-
-    /// Get a reference to stderr for log capturing.
-    pub fn stderr(&mut self) -> &mut std::process::ChildStderr {
-        &mut self.stderr
-    }
-}
-
-impl Drop for ServerProcess {
-    fn drop(&mut self) {
-        let _ = self.terminate();
-    }
 }

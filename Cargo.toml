@@ -35,8 +35,5 @@ libc = "0.2"
 nix = "0.32"
 chacha20poly1305 = { version = "0.11", features = ["rand_core"] }
 zeroize = "1"
-zeroize_derive = "1"
 base64 = "0.23"
-rand = "0.10.3"
-generic-array = "1.4"
 hmac = "0.13"

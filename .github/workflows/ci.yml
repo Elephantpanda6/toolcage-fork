@@ -68,7 +68,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-tarpaulin@0.19.0
+          tool: cargo-tarpaulin@0.39.0
       # Run coverage over the workspace except backend-ns (fork-heavy exec tests
       # segfault under instrumentation; fuzz/ is a separate workspace).
       - run: cargo tarpaulin --out Html --output-dir target/tarpaulin --workspace --exclude toolcage-backend-ns
